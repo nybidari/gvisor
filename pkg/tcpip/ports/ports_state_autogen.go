@@ -6,19 +6,37 @@ import (
 	"gvisor.dev/gvisor/pkg/state"
 )
 
-func (x *Flags) beforeSave() {}
-func (x *Flags) save(m state.Map) {
-	x.beforeSave()
-	m.Save("MostRecent", &x.MostRecent)
-	m.Save("LoadBalanced", &x.LoadBalanced)
+func (f *Flags) StateTypeName() string {
+	return "pkg/tcpip/ports.Flags"
 }
 
-func (x *Flags) afterLoad() {}
-func (x *Flags) load(m state.Map) {
-	m.Load("MostRecent", &x.MostRecent)
-	m.Load("LoadBalanced", &x.LoadBalanced)
+func (f *Flags) StateFields() []string {
+	return []string{
+		"MostRecent",
+		"LoadBalanced",
+		"TupleOnly",
+	}
+}
+
+func (f *Flags) beforeSave() {}
+
+// +checklocksignore
+func (f *Flags) StateSave(stateSinkObject state.Sink) {
+	f.beforeSave()
+	stateSinkObject.Save(0, &f.MostRecent)
+	stateSinkObject.Save(1, &f.LoadBalanced)
+	stateSinkObject.Save(2, &f.TupleOnly)
+}
+
+func (f *Flags) afterLoad() {}
+
+// +checklocksignore
+func (f *Flags) StateLoad(stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &f.MostRecent)
+	stateSourceObject.Load(1, &f.LoadBalanced)
+	stateSourceObject.Load(2, &f.TupleOnly)
 }
 
 func init() {
-	state.Register("ports.Flags", (*Flags)(nil), state.Fns{Save: (*Flags).save, Load: (*Flags).load})
+	state.Register((*Flags)(nil))
 }

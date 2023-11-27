@@ -1,4 +1,4 @@
-// Copyright 2018 Google LLC
+// Copyright 2018 The gVisor Authors.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -15,89 +15,133 @@
 package kernel
 
 import (
-	"sync/atomic"
-	"unsafe"
+	"math"
 
-	"gvisor.dev/gvisor/pkg/sentry/fs"
+	"gvisor.dev/gvisor/pkg/bitmap"
+	"gvisor.dev/gvisor/pkg/sentry/vfs"
 )
 
+type descriptorBucket [fdsPerBucket]descriptorAtomicPtr
+type descriptorBucketSlice []descriptorBucketAtomicPtr
+
+// descriptorTable is a two level table. The first level is a slice of
+// *descriptorBucket where each bucket is a slice of *descriptor.
+//
+// All objects are updated atomically.
 type descriptorTable struct {
-	// slice is a *[]unsafe.Pointer, where each element is actually
-	// *descriptor object, updated atomically.
-	//
 	// Changes to the slice itself requiring holding FDTable.mu.
-	slice unsafe.Pointer `state:".(map[int32]*descriptor)"`
+	slice descriptorBucketSliceAtomicPtr `state:".(map[int32]*descriptor)"`
 }
 
-// init initializes the table.
-func (f *FDTable) init() {
-	var slice []unsafe.Pointer // Empty slice.
-	atomic.StorePointer(&f.slice, unsafe.Pointer(&slice))
+// initNoLeakCheck initializes the table without enabling leak checking.
+//
+// This is used when loading an FDTable after S/R, during which the ref count
+// object itself will enable leak checking if necessary.
+func (f *FDTable) initNoLeakCheck() {
+	var slice descriptorBucketSlice // Empty slice.
+	f.slice.Store(&slice)
 }
+
+// init initializes the table with leak checking.
+func (f *FDTable) init() {
+	f.initNoLeakCheck()
+	f.InitRefs()
+	f.fdBitmap = bitmap.New(uint32(math.MaxUint16))
+}
+
+const (
+	// fdsPerBucketShift is chosen in such a way that the size of bucket is
+	// equal to one page.
+	fdsPerBucketShift = 9
+	fdsPerBucket      = 1 << fdsPerBucketShift
+	fdsPerBucketMask  = fdsPerBucket - 1
+)
 
 // get gets a file entry.
 //
 // The boolean indicates whether this was in range.
 //
 //go:nosplit
-func (f *FDTable) get(fd int32) (*fs.File, FDFlags, bool) {
-	slice := *(*[]unsafe.Pointer)(atomic.LoadPointer(&f.slice))
-	if fd >= int32(len(slice)) {
+func (f *FDTable) get(fd int32) (*vfs.FileDescription, FDFlags, bool) {
+	slice := *f.slice.Load()
+	bucketN := fd >> fdsPerBucketShift
+	if bucketN >= int32(len(slice)) {
 		return nil, FDFlags{}, false
 	}
-	d := (*descriptor)(atomic.LoadPointer(&slice[fd]))
+	bucket := slice[bucketN].Load()
+	if bucket == nil {
+		return nil, FDFlags{}, false
+	}
+	d := bucket[fd&fdsPerBucketMask].Load()
 	if d == nil {
 		return nil, FDFlags{}, true
 	}
 	return d.file, d.flags, true
 }
 
-// set sets an entry.
-//
-// This handles accounting changes, as well as acquiring and releasing the
-// reference needed by the table iff the file is different.
+// CurrentMaxFDs returns the number of file descriptors that may be stored in f
+// without reallocation.
+func (f *FDTable) CurrentMaxFDs() int {
+	slice := *f.slice.Load()
+	return len(slice) * fdsPerBucket
+}
+
+// set sets the file description referred to by fd to file. If file is non-nil,
+// f takes a reference on it. If file is nil, the file entry at fd is cleared.
+// If set replaces an existing file description that is different from `file`,
+// it returns it with the FDTable's reference transferred to the caller, which
+// must call f.drop on the returned file after unlocking f.mu.
 //
 // Precondition: mu must be held.
-func (f *FDTable) set(fd int32, file *fs.File, flags FDFlags) {
-	slice := *(*[]unsafe.Pointer)(atomic.LoadPointer(&f.slice))
+func (f *FDTable) set(fd int32, file *vfs.FileDescription, flags FDFlags) *vfs.FileDescription {
+	slicePtr := f.slice.Load()
 
+	bucketN := fd >> fdsPerBucketShift
 	// Grow the table as required.
-	if last := int32(len(slice)); fd >= last {
-		end := fd + 1
-		if end < 2*last {
-			end = 2 * last
+	if length := len(*slicePtr); int(bucketN) >= length {
+		newLen := int(bucketN) + 1
+		if newLen < 2*length {
+			// Ensure the table at least doubles in size without going over the limit.
+			newLen = 2 * length
+			if newLen > int(MaxFdLimit) {
+				newLen = int(MaxFdLimit)
+			}
 		}
-		slice = append(slice, make([]unsafe.Pointer, end-last)...)
-		atomic.StorePointer(&f.slice, unsafe.Pointer(&slice))
+		newSlice := append(*slicePtr, make([]descriptorBucketAtomicPtr, newLen-length)...)
+		slicePtr = &newSlice
+		f.slice.Store(slicePtr)
 	}
 
-	// Create the new element.
-	var d *descriptor
+	slice := *slicePtr
+
+	bucket := slice[bucketN].Load()
+	if bucket == nil {
+		bucket = &descriptorBucket{}
+		slice[bucketN].Store(bucket)
+	}
+
+	var desc *descriptor
 	if file != nil {
-		d = &descriptor{
+		desc = &descriptor{
 			file:  file,
 			flags: flags,
 		}
 	}
 
 	// Update the single element.
-	orig := (*descriptor)(atomic.SwapPointer(&slice[fd], unsafe.Pointer(d)))
+	orig := bucket[fd%fdsPerBucket].Swap(desc)
 
 	// Acquire a table reference.
-	if file != nil && (orig == nil || file != orig.file) {
-		file.IncRef()
+	if desc != nil && desc.file != nil {
+		if orig == nil || desc.file != orig.file {
+			desc.file.IncRef()
+		}
 	}
 
-	// Drop the table reference.
-	if orig != nil && file != orig.file {
-		f.drop(orig.file)
+	if orig != nil && orig.file != nil {
+		if desc == nil || desc.file != orig.file {
+			return orig.file
+		}
 	}
-
-	// Adjust used.
-	switch {
-	case orig == nil && file != nil:
-		atomic.AddInt32(&f.used, 1)
-	case orig != nil && file == nil:
-		atomic.AddInt32(&f.used, -1)
-	}
+	return nil
 }

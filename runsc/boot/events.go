@@ -15,21 +15,32 @@
 package boot
 
 import (
-	"gvisor.dev/gvisor/pkg/sentry/kernel"
+	"errors"
+
+	"gvisor.dev/gvisor/pkg/sentry/control"
 	"gvisor.dev/gvisor/pkg/sentry/usage"
 )
+
+// EventOut is the return type of the Event command.
+type EventOut struct {
+	Event Event `json:"event"`
+
+	// ContainerUsage maps each container ID to its total CPU usage.
+	ContainerUsage map[string]uint64 `json:"containerUsage"`
+}
 
 // Event struct for encoding the event data to JSON. Corresponds to runc's
 // main.event struct.
 type Event struct {
-	Type string      `json:"type"`
-	ID   string      `json:"id"`
-	Data interface{} `json:"data,omitempty"`
+	Type string `json:"type"`
+	ID   string `json:"id"`
+	Data Stats  `json:"data"`
 }
 
 // Stats is the runc specific stats structure for stability when encoding and
 // decoding stats.
 type Stats struct {
+	CPU    CPU    `json:"cpu"`
 	Memory Memory `json:"memory"`
 	Pids   Pids   `json:"pids"`
 }
@@ -58,24 +69,64 @@ type Memory struct {
 	Raw       map[string]uint64 `json:"raw,omitempty"`
 }
 
+// CPU contains stats on the CPU.
+type CPU struct {
+	Usage CPUUsage `json:"usage"`
+}
+
+// CPUUsage contains stats on CPU usage.
+type CPUUsage struct {
+	Kernel uint64   `json:"kernel,omitempty"`
+	User   uint64   `json:"user,omitempty"`
+	Total  uint64   `json:"total,omitempty"`
+	PerCPU []uint64 `json:"percpu,omitempty"`
+}
+
 // Event gets the events from the container.
-func (cm *containerManager) Event(_ *struct{}, out *Event) error {
-	stats := &Stats{}
-	stats.populateMemory(cm.l.k)
-	stats.populatePIDs(cm.l.k)
-	*out = Event{Type: "stats", Data: stats}
-	return nil
-}
-
-func (s *Stats) populateMemory(k *kernel.Kernel) {
-	mem := k.MemoryFile()
-	mem.UpdateUsage()
-	_, totalUsage := usage.MemoryAccounting.Copy()
-	s.Memory.Usage = MemoryEntry{
-		Usage: totalUsage,
+func (cm *containerManager) Event(cid *string, out *EventOut) error {
+	*out = EventOut{
+		Event: Event{
+			ID:   *cid,
+			Type: "stats",
+		},
 	}
-}
 
-func (s *Stats) populatePIDs(k *kernel.Kernel) {
-	s.Pids.Current = uint64(len(k.TaskSet().Root.ThreadGroups()))
+	// PIDs and check that container exists before going further.
+	pids, err := cm.l.pidsCount(*cid)
+	if err != nil {
+		return err
+	}
+	out.Event.Data.Pids.Current = uint64(pids)
+
+	// Memory usage.
+	mem := cm.l.k.MemoryFile()
+	_ = mem.UpdateUsage(nil) // best effort to update.
+	_, totalUsage := usage.MemoryAccounting.Copy()
+	switch containers := cm.l.containerCount(); containers {
+	case 0:
+		return errors.New("no container was found")
+
+	case 1:
+		// There is a single container, so total usage can only come from it.
+
+	default:
+		// In the multi-container case, reports 0 for the root (pause) container,
+		// since it's small and idle. Then equally split the usage to the other
+		// containers. At least the sum of all containers will correctly account
+		// for the memory used by the sandbox.
+		//
+		// TODO(gvisor.dev/issue/172): Proper per-container accounting.
+		if *cid == cm.l.sandboxID {
+			totalUsage = 0
+		} else {
+			totalUsage /= uint64(containers - 1)
+		}
+	}
+
+	out.Event.Data.Memory.Usage.Usage = totalUsage
+
+	// CPU usage by container.
+	out.ContainerUsage = control.ContainerUsage(cm.l.k)
+
+	return nil
 }
